@@ -53,23 +53,36 @@ def decompose_dual_width(
 
 
 def enforce_monotone_non_decreasing(steps_by_batch: Mapping[int, float]) -> dict[int, float]:
-    """Pool-Adjacent-Violators (isotonic) smoothing to remove local anchor kernel dips."""
+    """Bypass local non-monotonic anchor dips via linear interpolation across normal points.
+
+    Any batch point faster than the running maximum (e.g. an isolated tuned-kernel dip)
+    is skipped and replaced by linear interpolation between its surrounding non-dipped
+    points (or clamped to the running maximum if a dip occurs at the tail). Already
+    monotone curves are returned unchanged.
+    """
     batches = sorted(steps_by_batch)
-    blocks: list[list[float]] = []  # [sum, count]
-    for b in batches:
-        blocks.append([float(steps_by_batch[b]), 1.0])
-        while len(blocks) >= 2 and (blocks[-2][0] / blocks[-2][1]) > (blocks[-1][0] / blocks[-1][1]):
-            s2, c2 = blocks.pop()
-            blocks[-1][0] += s2
-            blocks[-1][1] += c2
+    if not batches:
+        return {}
+    kept_b = [batches[0]]
+    kept_v = [float(steps_by_batch[batches[0]])]
+    for b in batches[1:]:
+        v = float(steps_by_batch[b])
+        if v >= kept_v[-1]:
+            kept_b.append(b)
+            kept_v.append(v)
+
     out: dict[int, float] = {}
-    idx = 0
-    for s, c in blocks:
-        val = s / c
-        n = int(c)
-        for _ in range(n):
-            out[batches[idx]] = float(val)
-            idx += 1
+    j = 0
+    for b in batches:
+        while j + 1 < len(kept_b) and kept_b[j + 1] <= b:
+            j += 1
+        if b == kept_b[j]:
+            out[b] = kept_v[j]
+        elif j + 1 < len(kept_b):
+            frac = (b - kept_b[j]) / float(kept_b[j + 1] - kept_b[j])
+            out[b] = kept_v[j] + frac * (kept_v[j + 1] - kept_v[j])
+        else:
+            out[b] = kept_v[j]
     return out
 
 

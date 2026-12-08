@@ -108,10 +108,22 @@ def test_context_hbm_slope_lower_bound() -> None:
 
 
 def test_monotone_smoothing_and_boundary_diagnostics() -> None:
-    dipped = {1: 6.67, 2: 6.34, 3: 6.42, 4: 6.50, 8: 7.14}
+    dipped = {1: 6.67, 2: 6.34, 3: 6.42, 4: 6.50, 5: 7.00, 8: 7.14}
     smoothed = enforce_monotone_non_decreasing(dipped)
     vals = [smoothed[k] for k in sorted(smoothed)]
     assert vals == sorted(vals)
+    # Normal anchor endpoints are preserved intact; dipped interior points are linearly interpolated
+    assert smoothed[1] == pytest.approx(6.67)
+    assert smoothed[5] == pytest.approx(7.00)
+    assert smoothed[3] == pytest.approx(0.5 * (6.67 + 7.00))
+
+    # Already monotone curves must remain completely unchanged
+    clean = {1: 4.5, 4: 5.0, 16: 6.2}
+    assert enforce_monotone_non_decreasing(clean) == clean
+
+    # Tail dips clamp cleanly to the running maximum
+    tail_dip = {1: 5.0, 4: 6.0, 8: 5.8}
+    assert enforce_monotone_non_decreasing(tail_dip)[8] == pytest.approx(6.0)
 
     model = _make_model()
     warnings = model.diagnose_decode_anchors(2, {1: 6.68, 2: 6.84}, 4, {1: 6.30, 2: 6.00})

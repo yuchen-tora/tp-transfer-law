@@ -58,6 +58,7 @@ def evaluate_transfer(
     target_path: Path,
     *,
     bw_source: str = "local_aiter",
+    smooth_anchor_dips: bool = False,
     export_anchor_path: Path | None = None,
 ) -> dict[str, Any]:
     a1 = load_measurement(anchor1_path)
@@ -75,7 +76,15 @@ def evaluate_transfer(
 
     # Strictly blind: target measurement is NEVER passed to any predictor
     d_new, d_diag = model.predict_decode(
-        spec, a1.tp, a1.decode_batch, a2.tp, a2.decode_batch, tgt.tp, batches, seq_len=a1.decode_prompt_len
+        spec,
+        a1.tp,
+        a1.decode_batch,
+        a2.tp,
+        a2.decode_batch,
+        tgt.tp,
+        batches,
+        seq_len=a1.decode_prompt_len,
+        monotone_anchor_smooth=smooth_anchor_dips,
     )
     d_eq1 = predict_decode_eq1(a2.tp, a2.decode_batch, tgt.tp, batches)
     d_b1 = predict_decode_appendix_b1(a1.tp, a1.decode_batch, a2.tp, a2.decode_batch, tgt.tp, batches)
@@ -146,6 +155,11 @@ def main() -> None:
     ap.add_argument("--comm-profile", type=Path, default=DEFAULT_COMM)
     ap.add_argument("--model-profiles", type=Path, default=DEFAULT_MODELS)
     ap.add_argument("--bw-source", choices=("local_aiter", "table19"), default="local_aiter")
+    ap.add_argument(
+        "--smooth-anchor-dips",
+        action="store_true",
+        help="Skip local non-monotonic anchor dips and linearly interpolate before solving.",
+    )
     ap.add_argument("--model-key", type=str)
     ap.add_argument("--anchor1", type=Path)
     ap.add_argument("--anchor2", type=Path)
@@ -169,7 +183,16 @@ def main() -> None:
             ("deepseek_v41_flash_vllm", args.stage2_dir / "vllm-dsv41-tp2/measurements.json", args.stage2_dir / "vllm-dsv41-tp4/measurements.json", args.stage2_dir / "vllm-dsv41-tp8/measurements.json"),
         ]
         for mkey, p1, p2, pt in cases:
-            res = evaluate_transfer(args.comm_profile, args.model_profiles, mkey, p1, p2, pt, bw_source=args.bw_source)
+            res = evaluate_transfer(
+                args.comm_profile,
+                args.model_profiles,
+                mkey,
+                p1,
+                p2,
+                pt,
+                bw_source=args.bw_source,
+                smooth_anchor_dips=args.smooth_anchor_dips,
+            )
             _print_result(res)
             results.append(res)
     else:
@@ -183,6 +206,7 @@ def main() -> None:
             args.anchor2,
             args.target,
             bw_source=args.bw_source,
+            smooth_anchor_dips=args.smooth_anchor_dips,
             export_anchor_path=args.export_anchor,
         )
         _print_result(res)
