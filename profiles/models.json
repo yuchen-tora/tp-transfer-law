@@ -1,0 +1,40 @@
+{
+  "qwen3_32b_vllm": {
+    "name": "Qwen3-32B",
+    "num_layers": 64,
+    "hidden_size": 5120,
+    "num_kv_heads": 8,
+    "head_dim": 128,
+    "dtype_bytes": 2,
+    "kv_dtype_bytes": 2,
+    "ar_calls_per_step": 129,
+    "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64]
+  },
+  "qwen3_32b_sglang": {
+    "name": "Qwen3-32B",
+    "num_layers": 64,
+    "hidden_size": 5120,
+    "num_kv_heads": 8,
+    "head_dim": 128,
+    "dtype_bytes": 2,
+    "kv_dtype_bytes": 2,
+    "ar_calls_per_step": 129,
+    "cudagraph_capture_sizes": [1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64]
+  },
+  "deepseek_v41_flash_vllm": {
+    "name": "DeepSeek-V4.1-Flash",
+    "num_layers": 40,
+    "hidden_size": 5120,
+    "num_kv_heads": 1,
+    "head_dim": 512,
+    "dtype_bytes": 2,
+    "kv_dtype_bytes": 1,
+    "ar_calls_per_step": 81,
+    "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64],
+    "prefill_full_layers": 20,
+    "prefill_tail_tokens": 128,
+    "is_sparse_mla": true,
+    "is_mla_replicated_kv": true,
+    "mla_kv_dim": 576
+  }
+}
