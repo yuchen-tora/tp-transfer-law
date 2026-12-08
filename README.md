@@ -41,6 +41,20 @@ flowchart LR
 
 *(注：两个数字区间分别对应本机实测 `aiter-ar` 带宽口径 `local_aiter` 与论文 Table 19 常数口径 `table19`。)*
 
+### 关键实证图表
+
+**1. Dense 模型 Decode 离线消融（Qwen3-32B, vLLM）：** 通信剥离将 TP1+TP2 → TP4/TP8 的通信跳变误差从 7.9% / 11.9% 压低至 1.6% / 3.0%，并在盲测 TP2+TP4 → TP8 上全面压平小 batch 误差。
+
+![Decode Transfer Ablation](docs/figures/fig1_stage1_decode_ablation.png)
+
+**2. 跨引擎与跨架构盲测泛化（TP2+TP4 → TP8）：** 换到 SGLang 后 Eq. 1 与附录 B.1 失效（18% 误差），本方法保持 2.9%–3.2%；在 DeepSeek-V4.1-Flash 稀疏 MoE 上也清晰刻画出小 batch 启动底座与大 batch 优势。
+
+![Cross-Engine and Cross-Architecture Generalization](docs/figures/fig4_stage2_generalization.png)
+
+**3. 端到端 DES 与 8 卡 SLO 选型对照：** 将预测单步表零修改注入 InferaSim DES 后，Qwen3-32B 端到端误差压低至 1%–5%，8 卡 SLO 最优 TP 误选率从 15.7% / 26.4% 降至 3.3%（TP2+4 锚点仅 1.7%）。
+
+![End-to-End DES Verification](docs/figures/fig5_stage3_e2e_des.png)
+
 ---
 
 ## 目录结构
