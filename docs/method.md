@@ -45,15 +45,15 @@ $$\hat{s}_{w'}^{\text{Eq.1}}(b) = s_w(1) + \big(s_w(b) - s_w(1)\big) \cdot \frac
 附录 B.1 尝试用两个小宽度实测超额项的实际缩减比 $\rho \in [0.5, 1.0]$ 替代理想比例 $w/w'$，但**仍然把 $s_{w_2}(1)$ 锁死不变**。实测与 trace 证明这两点假设都不成立：
 
 - **$s_w(1)$ 根本不是固定项，而是 HBM 读权重主导**：Qwen3-32B 的 $s_w(1)$ 从 TP1 的 11.815 ms 一路降到 TP8 的 4.431 ms，几乎严格服从 $3.35 + 8.48/w\text{ ms}$（误差 < 1.2%，对应 7.31 TB/s 持续带宽）。Trace 显示 $b = 1$ 时 GEMM 读权重占 TP1 整步的 88%、TP4 的 70%。
-- **超额项缩减比 $\rho$ 远大于 0.50**：在 vLLM 上，$b = 4 \to 5$ 会触发 `wvSplitK` 切换到 `Tensile` 内核（跨 TP 都跳升 +1.15 至 +1.45 ms），再加上随 batch 增长的 All-Reduce 通信，导致 $b \ge 5$ 时实测 $\rho$ 高达 0.72–1.04。
-- **所谓“高精度”其实是两个错误刚好抵消**：在 vLLM 的 TP4 → TP8 大 batch 上，Eq. 1 误差只有 1.9%，纯粹是因为“锁死 $s_4(1)$ 高估了约 +0.97 ms”与“按 $\rho = 0.5$ 缩小低估了约 1 ms”碰巧相消。只要换到小 batch（$b \le 4$，误差飙到 19.0%）、TP2 → TP4（16.7%）、没有该内核跳变的 SGLang（17.9%），或者套用附录 B.1 破坏了抵消（TP4 → TP8 恶化到 12.3%、TP2 → TP4 恶化到 34.1%），误差立刻暴露。
+- **超额项缩减比 $\rho$ 远大于 0.50**：在 vLLM 上， $b = 4 \to 5$ 会触发 `wvSplitK` 切换到 `Tensile` 内核（跨 TP 都跳升 +1.15 至 +1.45 ms），再加上随 batch 增长的 All-Reduce 通信，导致 $b \ge 5$ 时实测 $\rho$ 高达 0.72–1.04。
+- **所谓“高精度”其实是两个错误刚好抵消**：在 vLLM 的 TP4 → TP8 大 batch 上，Eq. 1 误差只有 1.9%，纯粹是因为“锁死 $s_4(1)$ 高估了约 +0.97 ms”与“按 $\rho = 0.5$ 缩小低估了约 1 ms”碰巧相消。只要换到小 batch（ $b \le 4$，误差飙到 19.0%）、TP2 → TP4（16.7%）、没有该内核跳变的 SGLang（17.9%），或者套用附录 B.1 破坏了抵消（TP4 → TP8 恶化到 12.3%、TP2 → TP4 恶化到 34.1%），误差立刻暴露。
 
 ### 2.2 Prefill 迁移律：短输入撞 CPU 底座，长输入被通信拖住
 
 原论文用二次曲线 $T_w(n) = F + c_1 n + c_2 n^2$ 拟合 Prefill，迁移时保持 $F$ 不变、把 $c_1, c_2$ 乘以 $w / w'$。实测发现 Prefill 其实是两种完全不同的瓶颈拼在一起的：
 
-- **短输入（$n \le 512$）被 CPU 下发速度卡死**：Prefill 走 Eager 执行（没有 HIP Graph），CPU 逐个发 kernel 存在 23–29 ms（MoE 模型高达 90–98 ms）的硬底座，加卡也降不下来。
-- **中长输入（$n \ge 1024$）被跨卡 All-Reduce 通信拖慢**：单步激活通信字节数只取决于输入长度 $n$ 和隐藏维 $H$，**不随卡数减少**，只能靠多卡互联聚合带宽略微提速（MI355 上 RCCL 带宽 TP2/4/8 为 58 / 113 / 185 GB/s，TP4 到 TP8 只快 1.64× 而非 2×）。从 TP1 到 TP2 突然多出 129 次 All-Reduce，在 $n = 4096/8192$ 占到整步 34%–39%。原论文直接把通信按计算一样缩减，导致系统性低估 −9% 至 −37%；而不剥离通信直接拿 TP1+TP2 推 TP4，更会因为 TP1 → TP2 的通信跳变炸到 +57% 以上。
+- **短输入（ $n \le 512$）被 CPU 下发速度卡死**：Prefill 走 Eager 执行（没有 HIP Graph），CPU 逐个发 kernel 存在 23–29 ms（MoE 模型高达 90–98 ms）的硬底座，加卡也降不下来。
+- **中长输入（ $n \ge 1024$）被跨卡 All-Reduce 通信拖慢**：单步激活通信字节数只取决于输入长度 $n$ 和隐藏维 $H$，**不随卡数减少**，只能靠多卡互联聚合带宽略微提速（MI355 上 RCCL 带宽 TP2/4/8 为 58 / 113 / 185 GB/s，TP4 到 TP8 只快 1.64× 而非 2×）。从 TP1 到 TP2 突然多出 129 次 All-Reduce，在 $n = 4096/8192$ 占到整步 34%–39%。原论文直接把通信按计算一样缩减，导致系统性低估 −9% 至 −37%；而不剥离通信直接拿 TP1+TP2 推 TP4，更会因为 TP1 → TP2 的通信跳变炸到 +57% 以上。
 
 ### 2.3 长上下文外推：1k–2k 区间藏着两个“假斜率”陷阱
 
@@ -73,7 +73,7 @@ $$\hat{s}_{w'}^{\text{Eq.1}}(b) = s_w(1) + \big(s_w(b) - s_w(1)\big) \cdot \frac
 $$T(w) = T_{\text{comm}}(w) + T_{\text{kv}}(w) + f + \frac{W}{w}$$
 
 每一项都有明确的硬件物理含义：
-- **$T_{\text{comm}}(w)$（跨卡通信）**：步内所有 TP All-Reduce 的耗时，$w = 1$ 时为 0。
+- **$T_{\text{comm}}(w)$（跨卡通信）**：步内所有 TP All-Reduce 的耗时， $w = 1$ 时为 0。
 - **$T_{\text{kv}}(w)$（读 KV cache）**：Decode 阶段按每卡实际 KV-head 数读取 HBM 的理论耗时，Prefill 置 0。
 - **$f \ge 0$（固定本地底座）**：不随卡数减少的本地开销，包括 kernel 启动、轻量逐元素算子（RMSNorm、RoPE、残差加）和跨 TP 一致的内核切换台阶。
 - **$W / w$（可并行核心计算）**：随卡数严格等比切分的 GEMM 读权重（Decode）和矩阵乘/多头计算（Prefill）。
@@ -82,42 +82,55 @@ $$T(w) = T_{\text{comm}}(w) + T_{\text{kv}}(w) + f + \frac{W}{w}$$
 
 1. **通信与计算基本串行可加**：Transformer 每层 Attention 和 MLP 输出后都必须做 All-Reduce 同步才能进入下一层，在默认单流和 HIP Graph 模式下通信落在关键路径上，因此 $T(w) \approx T_{\text{comm}}(w) + T_{\text{local}}(w)$。（唯一例外是短 Prefill 的 CPU 下发瓶颈，由下文护栏 2 处理。）
 2. **通信不能交给 $f + W/w$ 一起拟合**：TP1 → TP2 有从 0 到非 0 的突变（如 Qwen3-32B $n = 4096$ 一次跳升 +96.6 ms），且 TP2 → TP4 → TP8 通信缩减慢于 $1/w$。必须先用机器级微基准把它精准减掉，剩下的本地计算才服从 $f + W/w$。
-3. **Trace 实证印证了拆分真实性**：在 Qwen3-32B $b = 1$ 上，仅靠外部通信微基准剥离后，反解出的 $f \approx 1.41\text{–}1.58\text{ ms}$、$W \approx 10.06\text{–}10.41\text{ ms}$，与 HIP profiler 单独测出的非 GEMM 底座（1.28–1.42 ms）和 TP1 GEMM 耗时（10.65 ms）几乎一一对应。
+3. **Trace 实证印证了拆分真实性**：在 Qwen3-32B $b = 1$ 上，仅靠外部通信微基准剥离后，反解出的 $f \approx 1.41\text{–}1.58\text{ ms}$ 与 $W \approx 10.06\text{–}10.41\text{ ms}$，与 HIP profiler 单独测出的非 GEMM 底座（1.28–1.42 ms）和 TP1 GEMM 耗时（10.65 ms）几乎一一对应。
 4. **必须按“逐 batch / 逐 length”独立反解**：不同 batch 会触发不同算子实现（如 vLLM 在 $b = 4 \to 5$、`16 -> 17`、`32 -> 33` 切内核），整条曲线并不共用同一对 $(f, W)$。固定负载点只沿 $w$ 反解，可以把复杂的跨 batch 跳变自然吸收进局部参数 $(f(b), W(b))$ 里。
 
 ### 3.2 外部通信与 KV 标定（严格盲测，跨模型复用）
 
 为了彻底杜绝目标宽度数据泄漏，解析项只依赖**一次性的机器级微基准**（[comm_mi355.json](../profiles/comm_mi355.json)）和**模型结构配置**（[models.json](../profiles/models.json)），换新模型不需要重新拟合：
 
-1. **分段 All-Reduce 通信模型**（[comm.py](../src/tp_transfer_law/comm.py)）：
-   - 单次通信消息大小 $M = B_{\text{eff}} \cdot H \cdot b_{\text{act}}$（Decode 时 $B_{\text{eff}}$ 向上对齐到 HIP Graph 捕获档位，Prefill 时 $B_{\text{eff}} = n$）。
-   - **小消息（$M \le 8\text{ MiB}$，自定义低延迟 All-Reduce 路径）**：线性延迟-带宽模型 $t_{\text{AR}}(w, M) = \tau_{\text{floor}}(w) + M / \text{BW}_{\text{custom}}(w)$。提供两种外部口径：
-     - `table19`（原论文常数）：TP2/4/8 分别为 7.81 us / 65.9 GB/s、10.06 us / 120.7 GB/s、11.40 us / 117.6 GB/s；
-     - `local_aiter`（**推荐**，本机实测 `1543` `aiter-ar` 带宽）：保留 Table 19 的图捕获延迟底座，带宽替换为本机实测的 60.1 / 117.8 / 223.5 GB/s（修正了原论文中 TP8 带宽反低于 TP4 的偏差）。
-   - **大消息（$M > 8\text{ MiB}$，回退 RCCL 路径）**：采用本机 `rccl-ar` 实测曲线分段线性插值，40 MiB 以上沿高带宽斜率线性外推。
-   - **步内通信次数**：标准模型默认 $2 N_{\text{layers}} + 1$（每层两次 + 词表嵌入一次）。对带滑动窗口有界回放（SWA bounded replay）的模型（如 DeepSeek-V4.1-Flash 前 20 层全长、后 20 层只算末尾 128 tokens），Prefill 通信分别按全长和尾窗消息大小累加。
+#### 1. 分段 All-Reduce 通信模型（[comm.py](../src/tp_transfer_law/comm.py)）
 
-2. **理论 HBM KV 项与斜率下界**：
-   - 标准 GQA 模型每卡承载 $\max(1, H_{\text{kv}}/w)$ 个 KV head（当 $w > H_{\text{kv}}$ 时自动体现 KV 复制），按 MI355 8 TB/s 峰值 HBM 带宽计算理论读取时间：
-     $$T_{\text{kv}}(w, b, L) = \frac{b \cdot L \cdot N_{\text{layers}} \cdot 2 \cdot \max(1, H_{\text{kv}}/w) \cdot d_h \cdot b_{\text{kv}}}{\text{BW}_{\text{HBM}}}$$
-   - 每 token 理论斜率下界为 $m_{\text{lb}}(w, b) = T_{\text{kv}}(w, b, 1)$；对有界 top-k 的稀疏 MLA 模型（如 DeepSeek-V4.1-Flash），KV 读取量与 $L$ 无关，置 $T_{\text{kv}} = 0$。
+- 单次通信消息大小 $M = B_{\text{eff}} \cdot H \cdot b_{\text{act}}$（Decode 时 $B_{\text{eff}}$ 向上对齐到 HIP Graph 捕获档位，Prefill 时 $B_{\text{eff}} = n$）。
+- **小消息（ $M \le 8\text{ MiB}$，自定义低延迟 All-Reduce 路径）**：线性延迟-带宽模型 $t_{\text{AR}}(w, M) = \tau_{\text{floor}}(w) + M / \text{BW}_{\text{custom}}(w)$。提供两种外部口径：
+  - `table19`（原论文常数）：TP2/4/8 分别为 7.81 us / 65.9 GB/s、10.06 us / 120.7 GB/s、11.40 us / 117.6 GB/s；
+  - `local_aiter`（**推荐**，本机实测 `1543` `aiter-ar` 带宽）：保留 Table 19 的图捕获延迟底座，带宽替换为本机实测的 60.1 / 117.8 / 223.5 GB/s（修正了原论文中 TP8 带宽反低于 TP4 的偏差）。
+- **大消息（ $M > 8\text{ MiB}$，回退 RCCL 路径）**：采用本机 `rccl-ar` 实测曲线分段线性插值，40 MiB 以上沿高带宽斜率线性外推。
+- **步内通信次数**：标准模型默认 $2 N_{\text{layers}} + 1$（每层两次 + 词表嵌入一次）。对带滑动窗口有界回放（SWA bounded replay）的模型（如 DeepSeek-V4.1-Flash 前 20 层全长、后 20 层只算末尾 128 tokens），Prefill 通信分别按全长和尾窗消息大小累加。
+
+#### 2. 理论 HBM KV 项与斜率下界
+
+标准 GQA 模型每卡承载 $\max(1, H_{\text{kv}}/w)$ 个 KV head（当 $w > H_{\text{kv}}$ 时自动体现 KV 复制），按 MI355 8 TB/s 峰值 HBM 带宽计算理论读取时间：
+
+$$T_{\text{kv}}(w, b, L) = \frac{b \cdot L \cdot N_{\text{layers}} \cdot 2 \cdot \max(1, H_{\text{kv}}/w) \cdot d_h \cdot b_{\text{kv}}}{\text{BW}_{\text{HBM}}}$$
+
+每 token 理论斜率下界为 $m_{\text{lb}}(w, b) = T_{\text{kv}}(w, b, 1)$；对有界 top-k 的稀疏 MLA 模型（如 DeepSeek-V4.1-Flash），KV 读取量与 $L$ 无关，置 $T_{\text{kv}} = 0$。
 
 ### 3.3 三步预测流程与四条物理护栏
 
 在 [model.py](../src/tp_transfer_law/model.py) 中，拿到两个小宽度锚点 $w_1 < w_2$ 的实测值后，逐 batch 或逐 length 执行三步：
 
-1. **剥离**：$T_{\text{core}}(w_i) = T(w_i) - T_{\text{comm}}(w_i) - T_{\text{kv}}(w_i),\; i \in \{1, 2\}$。
-2. **反解**：
-   $$W_{\text{raw}} = \frac{T_{\text{core}}(w_1) - T_{\text{core}}(w_2)}{1/w_1 - 1/w_2}, \qquad f_{\text{raw}} = T_{\text{core}}(w_2) - \frac{W_{\text{raw}}}{w_2}$$
-3. **加回目标宽度解析项**：
-   $$\hat{T}(w') = f + \frac{W}{w'} + T_{\text{comm}}(w') + T_{\text{kv}}(w')$$
+**第一步（剥离）**：扣除通信项与 KV 项，得到纯本地核心耗时：
+
+$$T_{\text{core}}(w_i) = T(w_i) - T_{\text{comm}}(w_i) - T_{\text{kv}}(w_i), \qquad i \in \lbrace 1, 2 \rbrace$$
+
+**第二步（反解）**：由两个小宽度锚点唯一解出固定底座与可并行项：
+
+$$W_{\text{raw}} = \frac{T_{\text{core}}(w_1) - T_{\text{core}}(w_2)}{1/w_1 - 1/w_2}, \qquad f_{\text{raw}} = T_{\text{core}}(w_2) - \frac{W_{\text{raw}}}{w_2}$$
+
+**第三步（加回）**：代入目标宽度 $w'$ 并加回解析通信项与 KV 项：
+
+$$\hat{T}(w') = f + \frac{W}{w'} + T_{\text{comm}}(w') + T_{\text{kv}}(w')$$
 
 同时加入四条简洁、无自由超参的物理护栏，防止极端边界发散：
 
-1. **非负护栏**：若 $W_{\text{raw}} < 0$（宽锚点因噪声略慢），钳制 $W = 0,\, f = \max(0, T_{\text{core}}(w_2))$；若 $f_{\text{raw}} < 0$（两锚点间呈超线性加速），钳制 $f = 0,\, W = w_2 \cdot \max(0, T_{\text{core}}(w_2))$。
-2. **Prefill Eager 下发底座护栏**：若最短实测输入 $n_{\min}$ 在两锚点间已几乎不加速（$T_{w_2}(n_{\min}) \ge 0.95\, T_{w_1}(n_{\min})$），说明已撞到 CPU 下发硬底座，强制 $\hat{T}(w', n) \ge T_{w_2}(n_{\min})$，防止剥离通信后把预测拉穿底座。
-3. **长上下文锚点与斜率下界护栏**：上下文外推避开 1k–2k 过渡区，取 4k–8k 以上双锚点 $(L_{\text{lo}}, L_{\text{hi}})$，并用理论 HBM 斜率兜底：$m = \max\!\left(\frac{T(L_{\text{hi}})-T(L_{\text{lo}})}{L_{\text{hi}}-L_{\text{lo}}},\, m_{\text{lb}}(w, b)\right)$。
-4. **锚点曲线自检与告警**：仅检查锚点自身就能提前预警两类高风险边界——(a) $b = 1$ 已几乎零加速（$s_{w_2}(1) \ge 0.92\,s_{w_1}(1)$，提示进入稀疏 MoE 启动底座区）；(b) 单个锚点出现局部凹坑（$s_w(b_i) < 0.985\,s_w(b_{i-1})$，提示底层内核特例切换，可按需开启保单调平滑）。
+1. **非负护栏**：若 $W_{\text{raw}} < 0$（宽锚点因噪声略慢），钳制 $W = 0$ 且 $f = \max(0, T_{\text{core}}(w_2))$；若 $f_{\text{raw}} < 0$（两锚点间呈超线性加速），钳制 $f = 0$ 且 $W = w_2 \cdot \max(0, T_{\text{core}}(w_2))$。
+2. **Prefill Eager 下发底座护栏**：若最短实测输入 $n_{\min}$ 在两锚点间已几乎不加速（ $T_{w_2}(n_{\min}) \ge 0.95 \cdot T_{w_1}(n_{\min})$），说明已撞到 CPU 下发硬底座，强制 $\hat{T}(w', n) \ge T_{w_2}(n_{\min})$，防止剥离通信后把预测拉穿底座。
+3. **长上下文锚点与斜率下界护栏**：上下文外推避开 1k–2k 过渡区，取 4k–8k 以上双锚点 $(L_{\text{lo}}, L_{\text{hi}})$，并用理论 HBM 斜率兜底：
+
+$$m = \max\left(\frac{T(L_{\text{hi}})-T(L_{\text{lo}})}{L_{\text{hi}}-L_{\text{lo}}}, m_{\text{lb}}(w, b)\right)$$
+
+4. **锚点曲线自检与告警**：仅检查锚点自身就能提前预警两类高风险边界——(a) $b = 1$ 已几乎零加速（ $s_{w_2}(1) \ge 0.92 \cdot s_{w_1}(1)$，提示进入稀疏 MoE 启动底座区）；(b) 单个锚点出现局部凹坑（ $s_w(b_i) < 0.985 \cdot s_w(b_{i-1})$，提示底层内核特例切换，可按需开启保单调平滑）。
 
 ---
 
@@ -141,7 +154,7 @@ $$T(w) = T_{\text{comm}}(w) + T_{\text{kv}}(w) + f + \frac{W}{w}$$
 
 ## 5. 实验结果与关键发现
 
-下文误差统一定义为相对误差 $\text{err} = \frac{\hat{y} - y}{y} \times 100\%$，中位/最大误差指绝对误差 $|\text{err}|$ 的中位数与最大值。
+下文误差统一定义为相对误差 $\text{err} = \frac{\hat{y} - y}{y} \times 100$%，中位/最大误差指绝对误差 $|\text{err}|$ 的中位数与最大值。
 
 ### 5.1 离线消融：Qwen3-32B on vLLM
 
@@ -218,7 +231,7 @@ $$T(w) = T_{\text{comm}}(w) + T_{\text{kv}}(w) + f + \frac{W}{w}$$
    - **两处可解释的引擎局部跳变**：SGLang TP4 在 b = 2–4 触发了非单调内核调优（TP4 b = 2 为 6.340 ms，反比 b = 1 的 6.673 ms 更快），造成 b = 2–4 局部 −12.5% 至 −14.6% 偏差（锚点自检模块只看 TP4 曲线就能自动报警）；Prefill 仅在 $n = 2048$ 出现 TP4/TP8 内核分界单点跳变（+60.5%），其余 7 档中位仅 3.65%。
 
 2. **跨架构泛化（DeepSeek-V4.1-Flash 稀疏 MoE）——看清物理适用边界**
-   - **小 batch 提前撞启动底座**：该模型 384 选 6 且为 FP4 权重，$b = 1$ 时活跃权重极小，TP2 → TP4 → TP8 步长为 6.676 → 6.066 → 6.047 ms，到 TP4 就已几乎不随卡数缩减。此时 $1/w$ 外推会低估约 −4.4%，而锁死 $s_4(1)$ 的附录 B.1 碰巧贴合底座（全区间 2.69%）。
+   - **小 batch 提前撞启动底座**：该模型 384 选 6 且为 FP4 权重， $b = 1$ 时活跃权重极小，TP2 → TP4 → TP8 步长为 6.676 → 6.066 → 6.047 ms，到 TP4 就已几乎不随卡数缩减。此时 $1/w$ 外推会低估约 −4.4%，而锁死 $s_4(1)$ 的附录 B.1 碰巧贴合底座（全区间 2.69%）。
    - **大 batch 依然最优，并暴露宽 EP 路由不均衡**：到 b = 64 激活大量不同专家时，本方法（**−6.08%**）仍是四类模型中误差最小的。所有模型在大 batch 上都偏低（TP4 → TP8 降幅仅为 TP2 → TP4 的 0.34× 而非 0.50×），原因是宽 EP 下最忙卡的路由峰值变高——这属于 EP 负载不均衡问题，不应硬塞进 TP 迁移律。
    - **Prefill 底座护栏立功**：40 层 MoE 的 Eager 下发底座高达 91–98 ms，底座护栏把朴素 $1/w$ 在 $n = 8192$ 的 −22.85% 误差减半至 −10.52%，整体中位 3.84%（优于原论文二次律的 4.87%）。
 
