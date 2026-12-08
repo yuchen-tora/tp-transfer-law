@@ -12,6 +12,11 @@
 
 $$T(w) = T_{\text{comm}}(w) + T_{\text{kv}}(w) + f + \frac{W}{w}$$
 
+**为什么可以这样拆分？**（完整推导与 HIP trace 实证见 [docs/method.md](docs/method.md) 第 3.1 节）：
+- **通信与计算近似串行可加，但通信不服从 $1/w$**：每层 `o_proj` 和 `down_proj` 后的 All-Reduce 位于硬数据依赖关键路径上，且在 TP1 → TP2 存在 0 到非 0 跳变、多卡区间带宽不按 2 倍增长，因此必须先用机器级微基准剥离。
+- **剥离通信后，本地算子按 Roofline 自然分为三类**：均分到各卡的 GEMM 权重读取/算力（严格按 $1/w$ 缩减）、可显式解析的 KV 读取项（覆盖 $w > H_{\text{kv}}$ 复制拐点与长上下文斜率下界），以及与卡数无关的固定底座 $f$（轻量复制算子、Graph 回放与内核启动开销）。
+- **逐 batch / 逐 length 独立反解**：把不同 batch 间的底层算子切换（如 `wvSplitK → Tensile`）吸收到局部 $(f(b), W(b))$ 中，避免整条曲线硬套同一组常数。
+
 ```mermaid
 flowchart LR
     A["两个小宽度实测锚点\n(w1 < w2，例如 TP2 / TP4)"] --> B["剥离解析通信与 KV\nT_core(w) = T(w) - T_comm(w) - T_kv(w)"]
