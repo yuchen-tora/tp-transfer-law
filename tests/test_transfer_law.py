@@ -158,3 +158,295 @@ def test_inferasim_anchor_export_schema() -> None:
     assert out["meta"]["tp"] == 8 and out["meta"]["prefix_caching"] is False
     assert len(out["sweep"]) == 3
     assert out["meta"]["prefill_anchor"]["curve_fit"]["fixed_ms"] > 0.0
+
+
+def test_prefill_contention_arbitrary_lengths_and_knee() -> None:
+    """Contention model must recover synthetic CPU/GPU knee, rising CPU floor, and unseen lengths."""
+    spec = ModelSpec.load_profile(MODEL_PROFILES, "qwen3_32b_vllm")
+    model = _make_model()
+    anchor_lens = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+    a0, a1_k = 90.0, 4.0
+    f_gpu, c1_k, c2_k = 12.0, 56.0, 4.0
+
+    def synth(tp: int, n: int) -> float:
+        u = n / 1024.0
+        t_cpu = a0 + a1_k * u
+        t_gpu = f_gpu + (c1_k * u + c2_k * u * u) / tp + model.comm_model.prefill_comm_ms(spec, tp, n)
+        return max(t_cpu, t_gpu)
+
+    p2 = {n: synth(2, n) for n in anchor_lens}
+    p4 = {n: synth(4, n) for n in anchor_lens}
+    unseen_lens = [768, 1536, 3072, 6144, 12288, 24576]
+    preds, diag = model.predict_prefill(spec, 2, p2, 4, p4, 8, unseen_lens)
+    for n in unseen_lens:
+        assert preds[n] == pytest.approx(synth(8, n), rel=1e-6)
+    assert diag["per_len"][768]["clamped_launch_floor"] is True
+    assert diag["per_len"][24576]["regime"] == "gpu_bound"
+    assert diag["fit"]["a1_ms_per_ktok"] == pytest.approx(a1_k, rel=1e-6)
+
+
+def test_prefill_packed_batch_quadratic_and_swa_comm() -> None:
+    """Packed 4x1024 must be faster than 1x4096 by exact quadratic attention delta."""
+    spec = ModelSpec.load_profile(MODEL_PROFILES, "qwen3_32b_vllm")
+    model = _make_model()
+    anchor_lens = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+    f_gpu, c1_k, c2_k = 12.0, 56.0, 4.0
+
+    def synth(tp: int, n: int) -> float:
+        u = n / 1024.0
+        return f_gpu + (c1_k * u + c2_k * u * u) / tp + model.comm_model.prefill_comm_ms(spec, tp, n)
+
+    p2 = {n: synth(2, n) for n in anchor_lens}
+    p4 = {n: synth(4, n) for n in anchor_lens}
+    preds, _ = model.predict_prefill_packed(
+        spec, 2, p2, 4, p4, 8, [[4096], [1024, 1024, 1024, 1024], [512] * 8]
+    )
+    # 1x4096 has S2 = 16 kTok^2, 4x1024 has S2 = 4 kTok^2 -> delta = 4.0 * 12 / 8 = 6.0 ms
+    assert preds[0] - preds[1] == pytest.approx(6.0, rel=1e-6)
+    # 8x512 has S2 = 2 kTok^2 -> delta vs 1x4096 = 4.0 * 14 / 8 = 7.0 ms
+    assert preds[0] - preds[2] == pytest.approx(7.0, rel=1e-6)
+
+    # SWA bounded replay: packed 4x1024 sends 4*128=512 tail tokens vs 128 for 1x4096
+    swa_spec = ModelSpec.load_profile(MODEL_PROFILES, "deepseek_v41_flash_vllm")
+    c_single = model.comm_model.prefill_comm_ms(swa_spec, 4, [4096])
+    c_packed = model.comm_model.prefill_comm_ms(swa_spec, 4, [1024, 1024, 1024, 1024])
+    assert c_packed > c_single
+
+
+def test_prefill_sparse_mla_replicated_linear_recovery() -> None:
+    """Sparse MLA models must fit (f_gpu, d1, c1) with c2=0 and extrapolate linearly."""
+    spec = ModelSpec.load_profile(MODEL_PROFILES, "deepseek_v41_flash_vllm")
+    model = _make_model()
+    anchor_lens = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+    a0, a1_k = 90.0, 2.0
+    f_gpu, d1_k, c1_k = 20.0, 3.5, 24.0
+
+    def synth(tp: int, n: int) -> float:
+        u = n / 1024.0
+        t_cpu = a0 + a1_k * u
+        t_gpu = f_gpu + d1_k * u + (c1_k * u) / tp + model.comm_model.prefill_comm_ms(spec, tp, n)
+        return max(t_cpu, t_gpu)
+
+    p2 = {n: synth(2, n) for n in anchor_lens}
+    p4 = {n: synth(4, n) for n in anchor_lens}
+    unseen = [3072, 6144, 12288, 24576]
+    preds, diag = model.predict_prefill(spec, 2, p2, 4, p4, 8, unseen)
+    assert diag["fit"]["c2_ms_per_ktok2"] == 0.0
+    assert diag["fit"]["d1_ms_per_ktok"] == pytest.approx(d1_k, rel=1e-5)
+    for n in unseen:
+        assert preds[n] == pytest.approx(synth(8, n), rel=1e-5)
+
+
+def test_predict_mixed_step_merged_eager_and_chunk_conservation() -> None:
+    """Mixed step must merge GEMM/comm on (n_p + b_d), add decode KV, and conserve quadratic attn."""
+    spec = ModelSpec.load_profile(MODEL_PROFILES, "qwen3_32b_vllm")
+    model = _make_model()
+    anchor_lens = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+    f_gpu, c1_k, c2_k = 12.0, 56.0, 4.0
+
+    def synth(tp: int, n: int) -> float:
+        u = n / 1024.0
+        return f_gpu + (c1_k * u + c2_k * u * u) / tp + model.comm_model.prefill_comm_ms(spec, tp, n)
+
+    p2 = {n: synth(2, n) for n in anchor_lens}
+    p4 = {n: synth(4, n) for n in anchor_lens}
+    fit = model.fit_prefill_contention(spec, 2, p2, 4, p4)
+
+    # 1. Pure prefill (b_d=0, L_pre=0) matches predict_prefill_batch identically
+    t_pf, _ = model.predict_prefill_batch(spec, fit, 8, [2048])
+    t_mx0, info0 = model.predict_mixed_step(spec, fit, 8, [(2048, 0)], num_decode=0, decode_ctx=1024)
+    assert t_mx0 == pytest.approx(t_pf, rel=1e-9)
+    assert info0["exits_cudagraph"] is True
+
+    # 2. Mixed step adds linear (b_d) + comm + decode KV, NOT full decode step
+    t_mx16_1k, info1 = model.predict_mixed_step(spec, fit, 8, [(2048, 0)], num_decode=16, decode_ctx=1024)
+    t_mx16_8k, info8 = model.predict_mixed_step(spec, fit, 8, [(2048, 0)], num_decode=16, decode_ctx=8192)
+    kv_delta = model.kv_model.decode_kv_ms(spec, 8, 16, 8192) - model.kv_model.decode_kv_ms(spec, 8, 16, 1024)
+    assert t_mx16_8k - t_mx16_1k == pytest.approx(kv_delta, rel=1e-6)
+    assert info8["decode_kv_ms"] > info1["decode_kv_ms"]
+
+    # 3. Continuation chunk conservation: sum(n_j^2 + 2*n_j*L_pre_j) == P^2
+    _, c1_info = model.predict_mixed_step(spec, fit, 8, [(2048, 0)], num_decode=0)
+    _, c2_info = model.predict_mixed_step(spec, fit, 8, [(2048, 2048)], num_decode=0)
+    _, c3_info = model.predict_mixed_step(spec, fit, 8, [(2048, 4096)], num_decode=0)
+    assert c1_info["sum_sq_eff"] + c2_info["sum_sq_eff"] + c3_info["sum_sq_eff"] == 6144 * 6144
+
+    # 4. Empty prefill_chunks falls back cleanly to pure decode step
+    t_dec, d_info = model.predict_mixed_step(spec, fit, 8, [], num_decode=16, decode_ctx=1024, decode_step_ms=5.2)
+    assert t_dec == pytest.approx(5.2) and d_info["exits_cudagraph"] is False
+
+
+def test_mixed_step_calibration_padded_prefix_grid_and_wave_occupancy() -> None:
+    """Verify Triton padded_prefix_grid (q>=2 padded, q=1 skipped) and SGLang wave-occupancy L_d."""
+    from tp_transfer_law import MixedStepCalibration, extract_clean_mixed_spikes
+
+    spec = ModelSpec.load_profile(MODEL_PROFILES, "qwen3_32b_vllm")
+    model = _make_model()
+    anchor_lens = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+    f_gpu, c1_k, c2_k = 12.0, 56.0, 4.0
+
+    def synth(tp: int, n: int) -> float:
+        u = n / 1024.0
+        return f_gpu + (c1_k * u + c2_k * u * u) / tp + model.comm_model.prefill_comm_ms(spec, tp, n)
+
+    fit = model.fit_prefill_contention(spec, 2, {n: synth(2, n) for n in anchor_lens}, 4, {n: synth(4, n) for n in anchor_lens})
+
+    # 1. Padded prefix grid: q_tail=1 is skipped (SKIP_DECODE), q_tail=8 pads to max_q=4080
+    cal_pad = MixedStepCalibration(prefix_scan_ms_per_tok=0.004, padded_prefix_grid=True)
+    t_q1, info_q1 = model.predict_mixed_step(spec, fit, 8, [(1, 4095), (4094, 0)], num_decode=1, calibration=cal_pad)
+    t_q8, info_q8 = model.predict_mixed_step(spec, fit, 8, [(8, 4088), (4080, 0)], num_decode=8, calibration=cal_pad)
+    assert info_q1["prefix_scan_ms"] == 0.0
+    assert info_q8["prefix_scan_ms"] == pytest.approx(0.004 * 4088, rel=1e-6)
+    assert t_q8 > t_q1 + 25.0
+
+    # 2. Wave-occupancy decode-in-prefill attention: at TP8 (8 Q-heads/GPU, 256 CUs), b=16 & b=32 = 1 wave, b=64 = 2 waves
+    cal_wav = MixedStepCalibration(decode_in_prefill_wave_ms_per_tok=0.002, num_cus=256)
+    _, i16 = model.predict_mixed_step(spec, fit, 8, [(2048, 0)], num_decode=16, decode_ctx=4096, calibration=cal_wav)
+    _, i32 = model.predict_mixed_step(spec, fit, 8, [(2048, 0)], num_decode=32, decode_ctx=4096, calibration=cal_wav)
+    _, i64 = model.predict_mixed_step(spec, fit, 8, [(2048, 0)], num_decode=64, decode_ctx=4096, calibration=cal_wav)
+    assert i16["decode_wave_ms"] == pytest.approx(8.192, rel=1e-6)
+    assert i32["decode_wave_ms"] == pytest.approx(8.192, rel=1e-6)
+    assert i64["decode_wave_ms"] == pytest.approx(16.384, rel=1e-6)
+
+    # 3. Clean spike recovery handles SGLang 2-spike split and vLLM 2-token SSE coalescing
+    assert extract_clean_mixed_spikes(
+        {"chunk_mixed_med_ms": [42.0, 98.0], "pure_decode_ms": 10.0, "prefill_ttft_med_ms": 140.0, "expected_chunks": 1},
+        "sglang",
+    ) == [pytest.approx(130.0)]
+    assert extract_clean_mixed_spikes(
+        {"chunk_mixed_med_ms": [77.4], "pure_decode_ms": 5.4, "prefill_ttft_med_ms": 162.4, "expected_chunks": 1},
+        "vllm",
+    ) == [pytest.approx(149.4)]
+
+
+def test_patch_inferasim_des_mixed_step_restores_hooks() -> None:
+    """Context manager hooks _CostKernel + _set_host_ms and restores everything cleanly on exit."""
+    from types import SimpleNamespace
+    from tp_transfer_law import MixedStepCalibration, patch_inferasim_des_mixed_step
+
+    class DummyKernel:
+        @staticmethod
+        def recording() -> bool:
+            return False
+
+        def decode_step_ms(self, batch: int, ctx: int, *a, **kw) -> float:
+            return 999.0
+
+        def mixed_step_ms(self, *a, **kw) -> float:
+            return 999.0
+
+    def dummy_set_host(reqs, req_cfg, projectors=()):
+        for r in reqs:
+            r.host_ms = 1.0
+
+    des_mod = SimpleNamespace(_CostKernel=DummyKernel, _set_host_ms=dummy_set_host)
+    spec = ModelSpec.load_profile(MODEL_PROFILES, "qwen3_32b_vllm")
+    model = _make_model()
+    anchor_lens = [128, 256, 512, 1024, 2048, 4096, 8192]
+    p2 = {n: 12.0 + 0.03 * n + model.comm_model.prefill_comm_ms(spec, 2, n) for n in anchor_lens}
+    p4 = {n: 12.0 + 0.015 * n + model.comm_model.prefill_comm_ms(spec, 4, n) for n in anchor_lens}
+    fit = model.fit_prefill_contention(spec, 2, p2, 4, p4)
+    cal = MixedStepCalibration(kv_context_mult=1.5, host_request_overhead_ms=10.5)
+
+    with patch_inferasim_des_mixed_step(
+        des_mod, model, spec, fit, 8, {1: 4.0, 8: 6.0, 16: 6.5}, calibration=cal
+    ):
+        assert DummyKernel.recording() is True
+        k = DummyKernel()
+        d1k = k.decode_step_ms(16, 1024)
+        d4k = k.decode_step_ms(16, 4096)
+        assert d1k == pytest.approx(6.5)
+        assert d4k > d1k
+        m_ms = k.mixed_step_ms(8, 2048, 1024, 2048, 1, decode_kvs=[1024] * 8, prefill_seqs=[(2048, 0)])
+        assert m_ms > 0.0 and m_ms < 500.0
+        reqs = [SimpleNamespace(host_ms=0.0)]
+        des_mod._set_host_ms(reqs, None)
+        assert reqs[0].host_ms == pytest.approx(11.5)
+
+    assert DummyKernel.recording() is False
+    assert DummyKernel().decode_step_ms(16, 1024) == 999.0
+    reqs2 = [SimpleNamespace(host_ms=0.0)]
+    des_mod._set_host_ms(reqs2, None)
+    assert reqs2[0].host_ms == pytest.approx(1.0)
+
+
+def test_mi355_collectives_all_primitives_and_modes() -> None:
+    """Verify MI355 comm profile provides AR, AG, RS, A2A in Graph & Eager across 2/4/8 GPUs."""
+    comm = AnalyticalCommModel.from_profile_json(COMM_PROFILE)
+    for w in (2, 4, 8):
+        for b in (8192, 1024 * 1024, 40 * 1024 * 1024, 64 * 1024 * 1024):
+            ar_g = comm.collective_call_ms("all_reduce", w, b, mode="graph", backend="rccl")
+            ar_e = comm.collective_call_ms("all_reduce", w, b, mode="eager", backend="rccl")
+            ag_g = comm.all_gather_ms(w, b, mode="graph", backend="rccl")
+            rs_g = comm.reduce_scatter_ms(w, b, mode="graph", backend="rccl")
+            a2a_g = comm.all_to_all_ms(w, b, mode="graph", backend="rccl")
+            assert ar_e >= ar_g > 0.0
+            assert ag_g > 0.0 and rs_g > 0.0 and a2a_g > 0.0
+        # Bandwidth-bound sanity: 64 MiB must take strictly longer than 8 KiB
+        assert comm.all_gather_ms(w, 64 * 1024 * 1024) > 10.0 * comm.all_gather_ms(w, 8192)
+        assert comm.reduce_scatter_ms(w, 64 * 1024 * 1024) > 10.0 * comm.reduce_scatter_ms(w, 8192)
+        assert comm.all_to_all_ms(w, 64 * 1024 * 1024) > 10.0 * comm.all_to_all_ms(w, 8192)
+    assert comm.all_gather_ms(1, 1024 * 1024) == 0.0
+    assert comm.reduce_scatter_ms(1, 1024 * 1024) == 0.0
+    assert comm.all_to_all_ms(1, 1024 * 1024) == 0.0
+
+
+def test_dp_ep_comm_primitives_distinguished() -> None:
+    """Verify (tp, dp, ep) explicitly distinguishes AR, AG+RS, and All-to-All."""
+    spec_agrs = ModelSpec.load_profile(MODEL_PROFILES, "deepseek_v41_flash_vllm")
+    spec_a2a = ModelSpec(**{**spec_agrs.__dict__, "ep_comm_mode": "all2all"})
+    comm = AnalyticalCommModel.from_profile_json(COMM_PROFILE)
+
+    # DP=1 under ag_rs: 0 AG/RS, only TP AR
+    assert comm.dp_ep_comm_ms(spec_agrs, 8, 1, 8, 32) == 0.0
+    assert comm.decode_comm_topology_ms(spec_agrs, 8, 1, 8, 32) == pytest.approx(
+        comm.decode_comm_ms(spec_agrs, 8, 32), rel=1e-9
+    )
+
+    # DP=8, TP=1 under ag_rs: 0 TP AR, strictly 40*(AG(8) + RS(8)) + 3-phase graph barrier skew
+    c_tp1_dp8 = comm.decode_comm_topology_ms(spec_agrs, 1, 8, 8, 32, use_graph_padding=False)
+    expected_dp8 = 40.0 * (
+        comm.all_gather_ms(8, 32 * 5120 * 2, mode="graph")
+        + comm.reduce_scatter_ms(8, 32 * 5120 * 2, mode="graph")
+        + 3.0 * comm.graph_barrier_skew_us(8) / 1000.0
+    )
+    assert c_tp1_dp8 == pytest.approx(expected_dp8, rel=1e-9)
+
+    # All-to-All mode charges 40 * 2 * A2A(ep) even at DP=1
+    c_a2a = comm.dp_ep_comm_ms(spec_a2a, 8, 1, 8, 32, mode="graph")
+    assert c_a2a > 0.0
+
+
+def test_cross_topology_decode_and_prefill_consistency() -> None:
+    """Verify predict_decode_topology and predict_prefill_topology reduce exactly at DP=1 and conserve MoE/Attn scaling."""
+    from tp_transfer_law import Topology
+
+    spec = ModelSpec.load_profile(MODEL_PROFILES, "deepseek_v41_flash_vllm")
+    model = _make_model()
+
+    # Synthetic clean DP=1 anchors (TP2/DP1/EP2 and TP4/DP1/EP4)
+    batches = [1, 2, 4, 8, 16, 32]
+    d2 = {b: 5.0 + (20.0 + 0.5 * b) / 2.0 + model.comm_model.decode_comm_ms(spec, 2, b) for b in batches}
+    d4 = {b: 5.0 + (20.0 + 0.5 * b) / 4.0 + model.comm_model.decode_comm_ms(spec, 4, b) for b in batches}
+
+    # Exact identity at DP=1 (TP8/DP1/EP8)
+    pred_dp1, _ = model.predict_decode(spec, 2, d2, 4, d4, 8, batches)
+    pred_topo, _ = model.predict_decode_topology(spec, 2, d2, 4, d4, Topology(8, 1, 8), batches)
+    for b in batches:
+        assert pred_topo[b] == pytest.approx(pred_dp1[b], rel=1e-9)
+
+    # Prefill cross-topology: all-DP parallel prefill cancels dp in EP term -> same linear rate as TP=tp'
+    lens = [256, 512, 1024, 2048, 4096, 8192]
+    p2 = {n: 20.0 + 0.002 * n + (0.04 * n) / 2.0 + model.comm_model.prefill_comm_ms(spec, 2, n) for n in lens}
+    p4 = {n: 20.0 + 0.002 * n + (0.04 * n) / 4.0 + model.comm_model.prefill_comm_ms(spec, 4, n) for n in lens}
+    fit = model.fit_prefill_contention(spec, 2, p2, 4, p4, launch_floor_guardrail=False)
+
+    # DP=1 identity
+    val_base, _ = model.predict_prefill_batch(spec, fit, 8, [4096])
+    val_topo, _ = model.predict_prefill_topology(spec, fit, Topology(8, 1, 8), 4096)
+    assert val_topo == pytest.approx(val_base, rel=1e-9)
+
+    # On TP2/DP4/EP8: 1 active rank (n_total=4096) must be strictly faster in GPU compute than 4 active ranks (n_total=16384)
+    t_1rank, info_1 = model.predict_prefill_topology(spec, fit, Topology(2, 4, 8), 4096, total_tokens_all_dp=4096, device_only=True)
+    t_4rank, info_4 = model.predict_prefill_topology(spec, fit, Topology(2, 4, 8), 4096, total_tokens_all_dp=16384, device_only=True)
+    assert t_4rank > t_1rank and info_4["comm_dst_ms"] > info_1["comm_dst_ms"]

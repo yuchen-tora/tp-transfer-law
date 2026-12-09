@@ -91,6 +91,7 @@ def evaluate_transfer(
     d_nv = predict_decode_naive_dual_width(a1.tp, a1.decode_batch, a2.tp, a2.decode_batch, tgt.tp, batches)
 
     p_new, p_diag = model.predict_prefill(spec, a1.tp, a1.prefill, a2.tp, a2.prefill, tgt.tp, ns)
+    p_leg, _ = model.predict_prefill_pointwise_legacy(spec, a1.tp, a1.prefill, a2.tp, a2.prefill, tgt.tp, ns)
     p_paper = predict_prefill_paper_quadratic(a2.tp, a2.prefill, tgt.tp, ns)
     p_nv = predict_prefill_naive_dual_width(a1.tp, a1.prefill, a2.tp, a2.prefill, tgt.tp, ns)
 
@@ -124,6 +125,7 @@ def evaluate_transfer(
         "prefill": {
             "paper_quadratic": _summarize(p_paper, tgt.prefill, ns),
             "naive_dual_width": _summarize(p_nv, tgt.prefill, ns),
+            "legacy_pointwise": _summarize(p_leg, tgt.prefill, ns),
             "dual_anchor_stripped": _summarize(p_new, tgt.prefill, ns),
         },
     }
@@ -146,6 +148,7 @@ def _print_result(res: dict[str, Any]) -> None:
     print(
         f"  Prefill med/max: Paper={p['paper_quadratic']['med_abs_err_pct']:.2f}%/{p['paper_quadratic']['max_abs_err_pct']:.2f}% | "
         f"Naive={p['naive_dual_width']['med_abs_err_pct']:.2f}%/{p['naive_dual_width']['max_abs_err_pct']:.2f}% | "
+        f"Legacy={p['legacy_pointwise']['med_abs_err_pct']:.2f}%/{p['legacy_pointwise']['max_abs_err_pct']:.2f}% | "
         f"Ours={p['dual_anchor_stripped']['med_abs_err_pct']:.2f}%/{p['dual_anchor_stripped']['max_abs_err_pct']:.2f}%"
     )
 
