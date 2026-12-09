@@ -313,12 +313,57 @@ $$m = \max\left(\frac{T(L_{\text{hi}})-T(L_{\text{lo}})}{L_{\text{hi}}-L_{\text{
 | All-Reduce 跳变与非理想带宽扩展 | **归本模型** | 机器级微基准（≤ 8 MiB Custom AR、> 8 MiB RCCL）先剥离再加回 |
 | 短 Prefill 的 CPU 下发底座 | **归本模型** | 根据两锚点最短输入自动触发下发底座护栏 |
 | 长上下文 CU 饱和与 MALL 缓存溢出 | **归本模型** | 用 4k–8k 以上锚点 + 理论 HBM KV 斜率下界 |
-| 稀疏 MoE 宽 EP 下的路由负载不均衡 | **不归本模型** | 交给 InferaSim 独立的 `ep_load_balance` 模块按 EP 宽度单独建模 |
-| 跨 `DP=1 ↔ DP>1` 通信体制切换 | **不归本模型** | 通信原语不同（All-Reduce vs AllGather/ReduceScatter），需各自采双锚点 |
+| 稀疏 MoE 宽 EP 下的路由负载不均衡 | **暂缓外挂** | 主模型提供均衡基线，有业务路由分布需求时再以独立外挂乘子接入 |
+| 跨 `DP=1 ↔ DP>1` 通信体制切换与 `TP×DP=8` 拓扑迁移 | **已支持（见第 7.3 节）** | 补齐 MI355 AllGather / ReduceScatter / All-to-All 曲线并按 `(tp, dp, ep)` 拆分 `attention_tp` 与 `ep` |
+| Chunked Prefill + Decode 混合步与端到端轨迹对齐 | **已支持（见第 7.2 节）** | 显式建模混合步退出 HIP Graph 后的合批执行，经 [inferasim_bridge.py](../src/tp_transfer_law/inferasim_bridge.py) 接入 InferaSim DES |
 | 跨 TP 突发掉出算子调优表（如 AITER CSV 缺失） | **预警而非硬拟合** | 静态查表预警 + 锚点非单调自检；若落在核心区间再补测单层微基准 |
 
 ### 6.2 新机型 / 新模型三步落地 SOP
 
-1. **新机型标定一次通信（约 5 分钟，后续永久复用）**：测量 TP2 / TP4 / TP8 下 10 KiB–40 MiB 的 `aiter-ar` 与 `rccl-ar` 曲线，写入 `profiles/comm_<arch>.json`。
-2. **新模型 / 新引擎采两个小宽度锚点（约 0.6–0.8 GPU-h）**：用 [sweep.py](../collectors/sweep.py) 关闭 prefix/radix caching，采集 TP2 与 TP4 的 Prefill（128–16384）、Decode（关键 batch，稳态 overlap ≥ 15 步）和 Context（至少包含 4k 与 8k）。
-3. **零卡盲推 TP8 并注入仿真器**：运行 [evaluate.py](../eval/evaluate.py) 加 `--export-anchor` 输出 TP8 标准 `--load-benchmark` JSON，确认 `warnings` 无高危异常后直接接入 InferaSim DES 做容量规划与 SLO 选型。
+1. **新机型标定一次通信（约 5 分钟，后续永久复用）**：测量 2 / 4 / 8 卡下 8 KiB–64 MiB 的 AllReduce、AllGather、ReduceScatter 与 All-to-All（Graph 与 Eager 双口径）曲线，写入 `profiles/comm_<arch>.json`。
+2. **新模型 / 新引擎采两个小宽度锚点（约 0.5–0.8 GPU-h）**：用 [sweep.py](../collectors/sweep.py) 关闭 prefix/radix caching，采集 TP2 与 TP4 的 Prefill（128–16384）、Decode（关键 batch，稳态 overlap ≥ 15 步）和 Context（至少包含 4k 与 8k）。
+3. **零卡盲推目标拓扑并注入仿真器**：运行 [evaluate.py](../eval/evaluate.py) 或调用 `predict_decode_topology` / `predict_prefill_topology` / `patch_inferasim_des_mixed_step` 零修改接入 InferaSim DES 做容量规划、混合并发回放与 `TP×DP=8` 拓扑选型。
+
+---
+
+## 7. 阶段性演进：从单步纯 TP 到混合并发与 TP×DP 全拓扑（MI355 实证）
+
+在双宽度通信剥离基线之上，按顺序完成了三项核心能力升级，全部保持严格盲测、零数据泄漏与既有单测零退化（当前 17/17 项单元测试全部通过）。
+
+### 7.1 阶段一：Prefill CPU/GPU 拐点竞争模型、连续长度与打包预填充
+
+将原先逐点迁移的 `predict_prefill` 升级为连续显式竞争模型（`PrefillContentionFit` / `fit_prefill_contention` / `predict_prefill_batch` / `predict_prefill_packed`）：
+
+$$\hat{T}_{\text{prefill}}(w', \{n_i\}) = \max\Bigl(a_0 + a_1 N,\; f_{\text{gpu}} + d_1 N + \frac{c_1 N + c_2 \sum n_i^2}{w'} + T_{\text{comm}}(w', \{n_i\})\Bigr)$$
+
+其中 $N = \sum n_i$ 为批内总预填充 token 数；同时按引擎 `custom_ar_max_bytes` 正确区分 AITER Custom AR（64 MiB）与 RCCL AR（8 MiB）。
+
+- **拐点尖峰消除（TP2+TP4 → TP8 盲测）**：SGLang Qwen3-32B 2048 tokens 高估从 +60.5% 压至 +9.0%（中位 2.31%、最大 9.60%）；DeepSeek-V4.1-Flash 4096/8192 误差压至 −0.9% / +4.7%（中位 2.54%）；vLLM Qwen3-32B 中位 4.71%–5.58%、最大 9.34%。
+- **留出中间/超长长度（768–24576）与多请求打包（4×1024、8×512、异构打包、4×2048）**：vLLM Qwen3-32B 留出长度中位 2.48%（24K 仅 −1.0%）、打包 5.79%；SGLang 打包 2.81%；DeepSeek-V4.1-Flash 留出长度 5.70%、打包 5.58%。
+
+### 7.2 阶段二：Chunked Prefill 混合步建模与真实 GPU 端到端对齐
+
+通过 TP4 独立 profiler trace 证实：vLLM 与 SGLang 混合步均退出 HIP Graph，在 Eager 模式下将 Prefill chunk 与在途 Decode token 合并执行 Linear/MoE/AR；并定位了两项引擎级 Attention 机制：vLLM ROCm `prefix_prefill._fwd_kernel` 在 `q_tail ≥ 2` 时的网格填充规律，以及 SGLang 混合步中在途 Decode 按 CU 波次占用（`ceil(b_d * (H_q / w') / N_CU) * L_d`）计费的规律。
+
+- **混合步单步盲测（180 个 TP8 实测点，涵盖 C ∈ {2048, 4096, 8192} 单块与多块续算）**：汇总中位误差 **5.2%**（vLLM Qwen3-32B 3.49%–3.82%，DeepSeek-V4.1-Flash 5.22%，SGLang Qwen3-32B 7.92% vs 朴素相加 19.7%–23.6%）。
+- **真实 TP8 开放到达端到端回放（轻载 / 近饱和 / 过载，经 `patch_inferasim_des_mixed_step` 零修改接入 InferaSim DES）**：
+  - 未改调度边界的默认同步 DES：SGLang TTFT 9.79% / TPOT 5.03% / 吞吐 0.26%；DeepSeek-V4.1-Flash 固定并发 c=48 误差 +0.1% / +0.3% / 0.0%。
+  - 对齐真实引擎 1 步异步/重叠调度边界后（步模型不变）：SGLang TTFT **4.13%** / TPOT **2.89%** / 吞吐 **0.19%**；DeepSeek-V4.1-Flash TTFT **4.10%** / TPOT **7.02%** / 吞吐 **0.30%**（原基线 TTFT 误差 47.5%）。
+
+### 7.3 阶段三：MI355 全原语通信库与 TP×DP=8 跨拓扑迁移
+
+在 MI355X 2 / 4 / 8 卡上补齐 8 KiB–64 MiB 全量程、Graph 与 Eager 双口径下的 7 类集合通信曲线（RCCL AR / AG / RS / A2A 与 AITER Custom AR / AG / RS，共 630 点）并写入 [comm_mi355.json](../profiles/comm_mi355.json)。结合 4 卡独立 trace（TP4/DP1、TP2/DP2、TP1/DP4，均为 EP4）证实：
+1. `DP=1` 仅触发 `tp` 组 AITER Custom AR（81 次/步）；`DP>1` 每层额外在 `dp` 组执行 `AgRsAll2AllManager` 3 张量批量 AllGather + ReduceScatter（40 对/步，Graph 步内含 Table 19 对应的 3 段屏障偏斜）；`TP=1` 省去全部 TP AR。
+2. Prefill 阶段按模型 `prefill_compressed_ratio` 正确区分压缩层与全长层的 `dp` 组 AG/RS 传输量。
+3. 当外推至低于最小锚点宽度（`dst_tp < w1`，如 TP2 → TP1）时，未切分 FP8 线性层与 MLA/`lm_head` 权重突破派发底噪进入 HBM 带宽区，由 `ModelSpec.tp_sharded_weight_bytes()` 施加物理下界。
+
+在 DeepSeek-V4.1-Flash 上**仅使用 2 个小锚点（2 卡 TP2/DP1/EP2 + 4 卡 TP4/DP1/EP4）**严格盲测全部四种 8 卡拓扑（TP8/DP1、TP4/DP2、TP2/DP4、TP1/DP8，EP=8）：
+
+| 评测维度 | 指标 | 新跨拓扑模型（2 小锚点） | 旧版 DP=1 迁移 | 原基线（InferaSim `80c08d9`） |
+|---|---|---:|---:|---:|
+| 8 卡单步 Decode（Job 2096） | 四拓扑中位 / 最大误差 | **4.34% / 8.01%** | 10.98% / 31.66% | — |
+| 8 卡真实端到端（Job 2094，全 22 工况） | TTFT / TPOT / 吞吐中位 | **7.45% / 4.82% / 3.94%** | 32.11% / 17.43% / 8.76% | 61.33% / 25.32% / 13.46% |
+| 8 卡固定并发（14 点） | TTFT / TPOT / 吞吐中位 | **7.45% / 4.82% / 5.39%** | 82.81% / 14.82% / 17.36% | 58.07% / 22.87% / 38.43% |
+| 8 卡开放回放（8 条） | TTFT / TPOT / 吞吐中位 | **8.80% / 3.24% / 0.21%** | 32.11% / 18.72% / 5.40% | 64.78% / 44.71% / 4.94% |
+| 跨拓扑两两配置排序（44 组） | 翻转数（翻转率） | **2 / 44（4.55%）** | 19 / 44（43.18%） | 20 / 44（45.45%） |
+

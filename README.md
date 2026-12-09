@@ -43,6 +43,9 @@ flowchart LR
 | DeepSeek-V4.1-Flash MoE | TP2+TP4 → TP8 | Decode b = 64 / Prefill 中位 | −11.17% / 4.87% | **−6.08%** / **3.84%** |
 | 长上下文外推（32k） | 同 TP (4k, 8k) → 32k | Decode 中位（全套件） | 12%–13%（短锚点最大 40%） | **1.06%–1.99%** |
 | 端到端 DES (Qwen3-32B) | TP1+TP2 → TP4/TP8 | 8 卡 SLO 最优 TP 误选率 | 15.7%（附录 B.1: 26.4%） | **3.3%**（TP2+4 锚点仅 **1.7%**） |
+| 连续 Prefill 与打包（3 套配置） | TP2+TP4 → TP8 | 2048 拐点 / 留出 768–24K / 打包 | +60.5% 尖峰（旧版） | 尖峰消除（**2.31%–5.58%** 中位），留出与打包 < 6% |
+| Chunked Prefill 混合步（180 点） | TP2+TP4 → TP8 | 混合单步中位 / 真实开放回放 TTFT | 19.7%–23.6% / 47.5% | **5.2%** 混合单步 / **4.1%** 开放回放（异步边界） |
+| DeepSeek-V4.1-Flash 跨拓扑（TP×DP=8） | 2 小锚点 → 4 种 8 卡拓扑 | 22 工况 TPOT / 吞吐 / 44 组排名翻转 | 25.3% / 13.5% / 20/44（45.5%） | **4.82%** / **3.94%** / **2/44（4.55%）** |
 
 *(注：两个数字区间分别对应本机实测 `aiter-ar` 带宽口径 `local_aiter` 与论文 Table 19 常数口径 `table19`。)*
 
@@ -72,14 +75,14 @@ tp-transfer-law/
 │   ├── method.md                    # 完整方法文档（物理机理、全量实验与适用边界）
 │   └── figures/                     # 5 张实证分析图表（fig1–fig5）
 ├── profiles/
-│   ├── comm_mi355.json              # MI355 All-Reduce 微基准曲线与 HBM 峰值带宽
-│   └── models.json                  # Qwen3-32B 与 DeepSeek-V4.1-Flash 架构定义
+│   ├── comm_mi355.json              # MI355 2/4/8 卡全原语微基准（AR/AG/RS/A2A，Graph & Eager，8 KiB–64 MiB）
+│   └── models.json                  # Qwen3-32B 与 DeepSeek-V4.1-Flash 架构与 MoE/EP 元数据
 ├── src/tp_transfer_law/
-│   ├── schema.py                    # ModelSpec、实测数据 Schema 与双锚点一致性校验
-│   ├── comm.py                      # 分段解析通信模型（Custom AR + RCCL）与 KV 模型
-│   ├── model.py                     # 核心 DualAnchorTransferModel、护栏与锚点诊断
+│   ├── schema.py                    # ModelSpec、Topology、实测数据 Schema 与双锚点一致性校验
+│   ├── comm.py                      # 全原语解析通信模型（AR / AG+RS / A2A，Graph & Eager）与 KV 模型
+│   ├── model.py                     # DualAnchorTransferModel（Prefill 竞争、混合步与 TP×DP 跨拓扑迁移）
 │   ├── baselines.py                 # 对比基线（Eq. 1、附录 B.1、朴素 1/w、Prefill 二次律）
-│   └── inferasim_bridge.py          # 导出 InferaSim --load-benchmark 标准 JSON
+│   └── inferasim_bridge.py          # 导出 InferaSim Anchor JSON 与零修改混合步/DP DES 桥接
 ├── collectors/
 │   ├── common.py                    # 公共 Slurm GPU 校验、显存清零与单波次重叠窗口计时
 │   ├── sweep.py                     # 统一采集脚本（vllm-qwen32b / sglang-qwen32b / vllm-dsv41）
@@ -87,7 +90,7 @@ tp-transfer-law/
 ├── eval/
 │   └── evaluate.py                  # 参数化 0 GPU 离线盲测评分与 Anchor 导出 CLI
 └── tests/
-    └── test_transfer_law.py         # 纯 CPU 单元测试（8 项核心性质与护栏回归）
+    └── test_transfer_law.py         # 纯 CPU 单元测试（17 项核心性质、混合步与跨拓扑回归）
 ```
 
 ---
