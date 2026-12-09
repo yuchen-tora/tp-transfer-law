@@ -9,6 +9,30 @@ from typing import Any, Mapping, Sequence
 
 
 @dataclass(frozen=True)
+class Topology:
+    """Single-node parallel layout (tp, dp, ep) with attention_tp = tp."""
+
+    tp: int
+    dp: int = 1
+    ep: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.tp < 1 or self.dp < 1:
+            raise ValueError(f"tp and dp must be >= 1, got tp={self.tp}, dp={self.dp}")
+        if self.ep is not None and self.ep < 1:
+            raise ValueError(f"ep must be >= 1, got ep={self.ep}")
+
+    @property
+    def world_size(self) -> int:
+        return int(self.tp * self.dp)
+
+    def effective_ep(self, spec: "ModelSpec") -> int:
+        if self.ep is not None:
+            return int(self.ep)
+        return self.world_size if spec.is_moe else 1
+
+
+@dataclass(frozen=True)
 class ModelSpec:
     """Model architecture and graph-capture metadata needed by analytical comm & KV terms."""
 
@@ -26,6 +50,73 @@ class ModelSpec:
     is_sparse_mla: bool = False
     is_mla_replicated_kv: bool = False
     mla_kv_dim: int = 0
+    custom_ar_max_bytes: int | None = None
+    num_attention_heads: int | None = None
+    # Optional MoE / EP metadata for cross-topology (TP x DP = W) transfer
+    num_moe_layers: int = 0
+    moe_intermediate_size: int = 0
+    num_routed_experts: int = 0
+    num_experts_per_tok: int = 0
+    num_shared_experts: int = 0
+    weight_dtype_bytes: float = 2.0
+    moe_weight_dtype_bytes: float = 2.0
+    ep_comm_mode: str = "ag_rs"
+    attn_linear_params_per_layer: int | None = None
+    vocab_size: int = 0
+    prefill_compressed_ratio: int = 1
+
+    @property
+    def is_moe(self) -> bool:
+        return self.num_moe_layers > 0 and self.num_routed_experts > 0 and self.num_experts_per_tok > 0
+
+    @property
+    def n_q_heads(self) -> int:
+        if self.num_attention_heads is not None:
+            return int(self.num_attention_heads)
+        return max(int(self.num_kv_heads), int(self.hidden_size // max(1, self.head_dim)))
+
+    def _attn_and_shared_params_per_layer(self) -> float:
+        if self.attn_linear_params_per_layer is not None:
+            attn_p = float(self.attn_linear_params_per_layer)
+        else:
+            attn_p = float(self.hidden_size * self.head_dim * (2 * self.n_q_heads + 2 * self.num_kv_heads))
+        shared_p = float(self.num_shared_experts * 3 * self.hidden_size * self.moe_intermediate_size)
+        return attn_p + shared_p
+
+    def tp_sharded_weight_bytes(self) -> float:
+        """Total unsharded weight bytes sharded across attention_tp (Attention + Shared + LM head)."""
+        per_layer = self._attn_and_shared_params_per_layer() * float(self.weight_dtype_bytes)
+        lm_head = float(self.vocab_size * self.hidden_size * self.dtype_bytes) if self.vocab_size > 0 else 0.0
+        return float(self.num_layers) * per_layer + lm_head
+
+    def attn_tp_weight_fraction(self, total_batch: int) -> float:
+        """Analytical fraction of active decode weight bytes sharded by attention_tp (vs ep)."""
+        if not self.is_moe:
+            return 1.0
+        moe_layer_frac = min(1.0, float(self.num_moe_layers) / float(max(1, self.num_layers)))
+        tp_bytes = self._attn_and_shared_params_per_layer() * float(self.weight_dtype_bytes)
+        n_exp = float(self.num_routed_experts)
+        top_k = min(n_exp, float(self.num_experts_per_tok))
+        b = max(1, int(total_batch))
+        expected_active_experts = n_exp * (1.0 - (1.0 - top_k / n_exp) ** b)
+        one_expert_params = float(3 * self.hidden_size * self.moe_intermediate_size)
+        ep_bytes = moe_layer_frac * expected_active_experts * one_expert_params * float(self.moe_weight_dtype_bytes)
+        dense_layer_extra = (1.0 - moe_layer_frac) * one_expert_params * max(1.0, top_k) * float(self.weight_dtype_bytes)
+        denom = tp_bytes + dense_layer_extra + ep_bytes
+        return float((tp_bytes + dense_layer_extra) / denom) if denom > 0.0 else 1.0
+
+    def attn_tp_prefill_fraction(self) -> float:
+        """Analytical fraction of linear prefill compute per token sharded by attention_tp (vs ep)."""
+        if not self.is_moe:
+            return 1.0
+        moe_layer_frac = min(1.0, float(self.num_moe_layers) / float(max(1, self.num_layers)))
+        # Weight by dtype_bytes as first-order proxy for tensor-core throughput (FP4 ~2x faster than FP8)
+        tp_work = self._attn_and_shared_params_per_layer() * float(self.weight_dtype_bytes)
+        one_expert_params = float(3 * self.hidden_size * self.moe_intermediate_size)
+        ep_work = moe_layer_frac * float(self.num_experts_per_tok) * one_expert_params * float(self.moe_weight_dtype_bytes)
+        dense_extra = (1.0 - moe_layer_frac) * float(self.num_experts_per_tok) * one_expert_params * float(self.weight_dtype_bytes)
+        denom = tp_work + dense_extra + ep_work
+        return float((tp_work + dense_extra) / denom) if denom > 0.0 else 1.0
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ModelSpec":
@@ -81,6 +172,11 @@ class AnchorMeasurement:
     prefill: dict[int, float]
     decode_context: dict[int, dict[int, float]]
     min_overlap_steps: int | None = None
+    ep: int | None = None
+
+    @property
+    def topology(self) -> Topology:
+        return Topology(tp=self.tp, dp=self.dp, ep=self.ep)
 
 
 def _extract_flag(cmd: Sequence[str], flag: str) -> str | None:
@@ -144,6 +240,7 @@ def load_measurement(meas_path: Path | str) -> AnchorMeasurement:
         prefill=prefill,
         decode_context=ctx,
         min_overlap_steps=min(overlaps) if overlaps else None,
+        ep=int(raw["ep"]) if raw.get("ep") is not None else None,
     )
 
 

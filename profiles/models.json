@@ -4,6 +4,7 @@
     "num_layers": 64,
     "hidden_size": 5120,
     "num_kv_heads": 8,
+    "num_attention_heads": 64,
     "head_dim": 128,
     "dtype_bytes": 2,
     "kv_dtype_bytes": 2,
@@ -15,17 +16,20 @@
     "num_layers": 64,
     "hidden_size": 5120,
     "num_kv_heads": 8,
+    "num_attention_heads": 64,
     "head_dim": 128,
     "dtype_bytes": 2,
     "kv_dtype_bytes": 2,
     "ar_calls_per_step": 129,
-    "cudagraph_capture_sizes": [1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64]
+    "cudagraph_capture_sizes": [1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64],
+    "custom_ar_max_bytes": 67108864
   },
   "deepseek_v41_flash_vllm": {
     "name": "DeepSeek-V4.1-Flash",
     "num_layers": 40,
     "hidden_size": 5120,
     "num_kv_heads": 1,
+    "num_attention_heads": 64,
     "head_dim": 512,
     "dtype_bytes": 2,
     "kv_dtype_bytes": 1,
@@ -35,6 +39,18 @@
     "prefill_tail_tokens": 128,
     "is_sparse_mla": true,
     "is_mla_replicated_kv": true,
-    "mla_kv_dim": 576
+    "mla_kv_dim": 576,
+    "custom_ar_max_bytes": 67108864,
+    "num_moe_layers": 40,
+    "moe_intermediate_size": 2304,
+    "num_routed_experts": 384,
+    "num_experts_per_tok": 6,
+    "num_shared_experts": 1,
+    "weight_dtype_bytes": 1.0,
+    "moe_weight_dtype_bytes": 0.5,
+    "ep_comm_mode": "ag_rs",
+    "attn_linear_params_per_layer": 137550000,
+    "vocab_size": 129280,
+    "prefill_compressed_ratio": 2
   }
 }
