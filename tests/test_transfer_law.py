@@ -450,3 +450,40 @@ def test_cross_topology_decode_and_prefill_consistency() -> None:
     t_1rank, info_1 = model.predict_prefill_topology(spec, fit, Topology(2, 4, 8), 4096, total_tokens_all_dp=4096, device_only=True)
     t_4rank, info_4 = model.predict_prefill_topology(spec, fit, Topology(2, 4, 8), 4096, total_tokens_all_dp=16384, device_only=True)
     assert t_4rank > t_1rank and info_4["comm_dst_ms"] > info_1["comm_dst_ms"]
+
+
+def test_bench_collectives_merge_profile_roundtrip(tmp_path: Path) -> None:
+    """Verify bench_collectives.py --merge-profile builds a valid profile loadable by AnalyticalCommModel."""
+    import importlib.util
+    import json
+
+    script_path = Path(__file__).resolve().parents[1] / "collectors" / "bench_collectives.py"
+    spec_mod = importlib.util.spec_from_file_location("bench_collectives", script_path)
+    assert spec_mod and spec_mod.loader
+    mod = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(mod)
+
+    for w in (2, 4, 8):
+        pts_g = [{"bytes": b, "gpu_ms": 0.008 + b / (100e9 * (w / 2)) * 1000.0} for b in (8192, 2097152, 41943040)]
+        pts_e = [{"bytes": b, "gpu_ms": 0.030 + b / (100e9 * (w / 2)) * 1000.0} for b in (8192, 2097152, 41943040)]
+        payload = {
+            "world_size": w,
+            "collectives": {
+                "rccl_all_reduce": {"graph": pts_g, "eager": pts_e},
+                "rccl_all_gather": {"graph": pts_g, "eager": pts_e},
+                "rccl_reduce_scatter": {"graph": pts_g, "eager": pts_e},
+                "rccl_all_to_all": {"graph": pts_g, "eager": pts_e},
+                "aiter_all_reduce": {"graph": pts_g, "eager": pts_e},
+            },
+        }
+        (tmp_path / f"collectives_w{w}.json").write_text(json.dumps(payload))
+
+    out_prof = tmp_path / "comm_mi325.json"
+    prof = mod.merge_collective_jsons_to_profile(tmp_path, hardware="mi325x", hbm_peak_gbps=6000.0)
+    out_prof.write_text(json.dumps(prof))
+
+    comm = AnalyticalCommModel.from_profile_json(out_prof)
+    kv = AnalyticalKVModel.from_profile_json(out_prof)
+    assert kv.hbm_peak_gbps == pytest.approx(6000.0)
+    assert comm.all_gather_ms(4, 4 * 1024 * 1024, mode="graph") > 0.0
+    assert comm.all_to_all_ms(8, 4 * 1024 * 1024, mode="eager") > 0.0

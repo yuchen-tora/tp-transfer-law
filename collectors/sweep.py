@@ -133,7 +133,16 @@ def stream_sglang(port: int, prompt_ids: list[int], max_tokens: int, barrier: th
     return {"token_ts": token_ts, "usage": {"prompt_tokens": pt, "completion_tokens": ct}}
 
 
-def build_docker_cmd(preset: str, tp: int, port: int, assigned: list[Path], name: str) -> tuple[list[str], dict[str, Any]]:
+def build_docker_cmd(
+    preset: str,
+    tp: int,
+    port: int,
+    assigned: list[Path],
+    name: str,
+    *,
+    image_override: str | None = None,
+    model_dir_override: Path | None = None,
+) -> tuple[list[str], dict[str, Any]]:
     gpu_args = ["--device=/dev/kfd"] + [f"--device={d}" for d in assigned]
     visible = ",".join(str(i) for i in range(len(assigned)))
     base = [
@@ -146,8 +155,8 @@ def build_docker_cmd(preset: str, tp: int, port: int, assigned: list[Path], name
     ]
 
     if preset == "vllm-qwen32b":
-        image = "vllm/vllm-openai-rocm:v0.34.0"
-        model_dir = Path("/data/checkpoints/Qwen/Qwen3-32B")
+        image = image_override or "vllm/vllm-openai-rocm:v0.34.0"
+        model_dir = model_dir_override or Path("/data/checkpoints/Qwen/Qwen3-32B")
         cache = Path.home() / ".cache/transfer-law-vllm0340"
         for sub in ("triton", "inductor", "xdg"):
             (cache / sub).mkdir(parents=True, exist_ok=True)
@@ -167,8 +176,8 @@ def build_docker_cmd(preset: str, tp: int, port: int, assigned: list[Path], name
         ]
         meta = dict(engine="vllm", dtype="bfloat16", model=str(model_dir), image=image, served="qwen3-32b", log="vllm.log")
     elif preset == "sglang-qwen32b":
-        image = "lmsysorg/sglang:v0.5.23-rocm10-mi35x"
-        model_dir = Path("/data/checkpoints/Qwen/Qwen3-32B")
+        image = image_override or "lmsysorg/sglang:v0.5.23-rocm10-mi35x"
+        model_dir = model_dir_override or Path("/data/checkpoints/Qwen/Qwen3-32B")
         cache = Path.home() / ".cache/dual-anchor-sglang0523"
         for sub in ("triton", "inductor", "xdg", "aiter", "tmp"):
             (cache / sub).mkdir(parents=True, exist_ok=True)
@@ -191,8 +200,8 @@ def build_docker_cmd(preset: str, tp: int, port: int, assigned: list[Path], name
         ]
         meta = dict(engine="sglang", dtype="bfloat16", model=str(model_dir), image=image, served="qwen3-32b", log="sglang.log")
     elif preset == "vllm-dsv41":
-        image = "vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616"
-        model_dir = Path("/data/checkpoints/deepseek-ai/DeepSeek-V4.1-Flash-1017")
+        image = image_override or "vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616"
+        model_dir = model_dir_override or Path("/data/checkpoints/deepseek-ai/DeepSeek-V4.1-Flash-1017")
         cache = Path.home() / ".cache/v41-bench/mi355x-96c884e58773-8be45ce04760"
         for sub in ("vllm", "triton", "inductor", "tilelang", "tmp"):
             (cache / sub).mkdir(parents=True, exist_ok=True)
@@ -227,6 +236,8 @@ def main() -> None:
     ap.add_argument("--preset", required=True, choices=("vllm-qwen32b", "sglang-qwen32b", "vllm-dsv41"))
     ap.add_argument("--tp", type=int, required=True, choices=(1, 2, 4, 8))
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--image", default=None, help="Optional Docker image override for another machine/build")
+    ap.add_argument("--model-dir", type=Path, default=None, help="Optional checkpoint directory override")
     args = ap.parse_args()
 
     out_dir = args.out / f"{args.preset}-tp{args.tp}"
@@ -234,7 +245,15 @@ def main() -> None:
     vram = wait_vram_clear(assigned)
     port = pick_free_port(29100 + args.tp * 10)
     cname = f"tplaw-{args.preset}-tp{args.tp}-{os.environ.get('SLURM_JOB_ID', os.getpid())}-{port}"
-    cmd, meta = build_docker_cmd(args.preset, args.tp, port, assigned, cname)
+    cmd, meta = build_docker_cmd(
+        args.preset,
+        args.tp,
+        port,
+        assigned,
+        cname,
+        image_override=args.image,
+        model_dir_override=args.model_dir,
+    )
     image_id = verify_image_and_gpus(meta["image"], Path(meta["model"]), assigned, bdfs)
 
     is_sglang = meta["engine"] == "sglang"

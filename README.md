@@ -85,7 +85,9 @@ tp-transfer-law/
 │   └── inferasim_bridge.py          # 导出 InferaSim Anchor JSON 与零修改混合步/DP DES 桥接
 ├── collectors/
 │   ├── common.py                    # 公共 Slurm GPU 校验、显存清零与单波次重叠窗口计时
-│   ├── sweep.py                     # 统一采集脚本（vllm-qwen32b / sglang-qwen32b / vllm-dsv41）
+│   ├── bench_collectives.py         # 2/4/8 卡全原语微基准（AR/AG/RS/A2A，Graph & Eager）与画像合并
+│   ├── run_bench_collectives.sh     # 通信微基准 Slurm 启动模板（新机型一键标定）
+│   ├── sweep.py                     # 统一采集脚本（支持 --image / --model-dir 覆盖）
 │   └── run_slurm.sh                 # Slurm 串行采集入口
 ├── eval/
 │   └── evaluate.py                  # 参数化 0 GPU 离线盲测评分与 Anchor 导出 CLI
@@ -132,6 +134,28 @@ PYTHONPATH=src python3 eval/evaluate.py \
 # 仅需采集两个小宽度锚点（如 TP2 和 TP4）即可外推 TP8
 sbatch --gres=gpu:2 collectors/run_slurm.sh sglang-qwen32b 2 ./out
 sbatch --gres=gpu:4 collectors/run_slurm.sh sglang-qwen32b 4 ./out
+```
+
+### 5. 在新机型（如 MI325X）上标定通信并复测
+
+```bash
+# 1) 顺序采集 2 / 4 / 8 卡全原语通信微基准（几分钟完成）
+IMAGE=<rocm-vllm-image> OUT_DIR=./comm_mi325 sbatch -p <partition> --gres=gpu:2 collectors/run_bench_collectives.sh 2
+IMAGE=<rocm-vllm-image> OUT_DIR=./comm_mi325 sbatch -p <partition> --gres=gpu:4 collectors/run_bench_collectives.sh 4
+IMAGE=<rocm-vllm-image> OUT_DIR=./comm_mi325 sbatch -p <partition> --gres=gpu:8 collectors/run_bench_collectives.sh 8
+
+# 2) 纯 CPU 合并为硬件通信画像（MI325X HBM 峰值 6000 GB/s）
+python3 collectors/bench_collectives.py --merge-profile \
+  --in-dir ./comm_mi325 --hardware mi325x --hbm-peak-gbps 6000 \
+  --out profiles/comm_mi325.json
+
+# 3) 采集 TP2 / TP4 小锚点与 TP8 留出集（可传入 --image / --model-dir 覆盖），做零改代码盲测
+PYTHONPATH=src python3 eval/evaluate.py \
+  --comm-profile profiles/comm_mi325.json \
+  --model-key qwen3_32b_vllm \
+  --anchor1 ./out/vllm-qwen32b-tp2/measurements.json \
+  --anchor2 ./out/vllm-qwen32b-tp4/measurements.json \
+  --target  ./out/vllm-qwen32b-tp8/measurements.json
 ```
 
 ---
